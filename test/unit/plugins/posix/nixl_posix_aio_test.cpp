@@ -507,6 +507,22 @@ main() {
         AIO_CHECK(pread(test.fd, observed.data(), observed.size(), active_count * block_size) == 0);
     }
 
+    if (nixlPosixIOQueue::instantiate("POSIXAIO", 64, 16)) {
+        setSubmitMode(submitMode::PASS_THROUGH);
+        // EOF is a real I/O failure. Reap it and permit release even without cancel support.
+        aioTest test(2, 64, "POSIXAIO");
+        nixlPosixFileMD file_md(test.fd, "");
+        {
+            aioRequest eof(test, file_md, 0, 2, NIXL_READ);
+            AIO_CHECK(eof.request.postXfer() == NIXL_IN_PROG);
+            AIO_CHECK(waitFor(eof) == NIXL_ERR_BACKEND);
+            AIO_CHECK(eof.request.isComplete());
+        }
+        AIO_CHECK(test.drain() == NIXL_SUCCESS);
+        aioRequest write(test, file_md, 0, 2);
+        AIO_CHECK(write.request.postXfer() == NIXL_IN_PROG);
+        AIO_CHECK(waitFor(write) == NIXL_SUCCESS);
+    }
     // A queue without cancellation support must keep a partially enqueued request alive until its
     // accepted prefix completes. POSIX AIO inherits the default no-op cancel implementation.
     if (nixlPosixIOQueue::instantiate("POSIXAIO", 64, 16)) {

@@ -956,12 +956,17 @@ test_posix_release_active(const std::string &test_files_dir_path_abs_path, bool 
     }
     std::cout << "Release of active transfer refused, request stays valid" << std::endl;
 
+    // Some I/O is still in the software queue (256 entries vs. two submission batches).
+    // io_uring drops that I/O; unsupported engines let the transfer finish as usual.
+    agent.cancelXferReq(*treq);
+    agent.cancelXferReq(*treq);
+
     print_segment_title(phase_title("Draining the refused transfer with a second write"));
 
     // A second write polls the shared queue, reaping the refused transfer's completions and
     // cancellations (ASAN reports the old delete-on-release here as heap-use-after-free in
-    // ioDoneClb()). The refused release requested cancellation, so part of the first write
-    // may be aborted; the drain write covers every descriptor with identical bytes, keeping
+    // ioDoneClb()). The explicit cancellation may abort part of the first write;
+    // the drain write covers every descriptor with identical bytes, keeping
     // the final file contents deterministic.
     nixlXferReqH *treq_drain = nullptr;
     status = agent.createXferReq(NIXL_WRITE,
@@ -1003,14 +1008,22 @@ test_posix_release_active(const std::string &test_files_dir_path_abs_path, bool 
 
     print_segment_title(phase_title("Releasing the drained transfer"));
 
-    // Poll the refused transfer to completion. As long as the agent reports the stored
-    // release error without polling the backend, this loop exits on the first call; the
-    // drain's polls above reap the completions instead. If the agent polls the backend for
-    // real, a partly canceled transfer ends with NIXL_ERR_BACKEND, so the loop only
-    // requires the status to leave NIXL_IN_PROG.
     do {
         status = agent.getXferStatus(treq);
     } while (status == NIXL_IN_PROG);
+
+#if defined(HAVE_LIBURING) && !defined(HAVE_LINUXAIO)
+    const bool expect_cancel = true; // io_uring is also the default in this build
+#else
+    const bool expect_cancel = use_uring;
+#endif
+    const auto expected_status = expect_cancel ? NIXL_ERR_CANCELED : NIXL_SUCCESS;
+    if (status != expected_status) {
+        std::cerr << "Unexpected status after cancelXferReq: " << nixlEnumStrings::statusStr(status)
+                  << std::endl;
+        return 1;
+    }
+    std::cout << "Status after cancelXferReq: " << nixlEnumStrings::statusStr(status) << std::endl;
 
     // All I/Os of the first transfer have completed, so the release now succeeds.
     status = agent.releaseXferReq(treq);

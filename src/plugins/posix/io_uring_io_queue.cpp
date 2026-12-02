@@ -107,7 +107,7 @@ private:
     nixl_status_t
     driveSubmissions(void);
     void
-    failQueuedIOs(void *ctx);
+    cancelQueuedIOs(void *ctx);
     void
     prepareSQEs(void);
     void
@@ -115,14 +115,14 @@ private:
     void
     queueForSubmission(nixlPosixIoUringIO *io);
     void
-    finishIO(nixlPosixIoUringIO *io, int res, bool error);
+    finishIO(nixlPosixIoUringIO *io, int error);
     void
     handleIOCompletion(nixlPosixIoUringIO *io, int res);
     void
-    handleCancelCompletion(nixlPosixIoUringCancel *cancel);
+    handleCancelCompletion(nixlPosixIoUringCancel *cancel, int res);
 
     struct io_uring uring; // The io_uring instance for async I/O operations
-    bool terminal_error_ = false;
+    bool submit_error_logged_ = false;
     std::list<nixlPosixIoUringIO *> cancels_to_submit_;
     std::vector<nixlPosixIoUringCancel> cancels_;
 };
@@ -182,7 +182,7 @@ nixlPosixIOQueueUring::prepareSQEs(void) {
 }
 
 void
-nixlPosixIOQueueUring::failQueuedIOs(void *ctx) {
+nixlPosixIOQueueUring::cancelQueuedIOs(void *ctx) {
     for (auto it = ios_to_submit_.begin(); it != ios_to_submit_.end();) {
         nixlPosixIoUringIO *io = *it;
         if (io->ctx_ != ctx) {
@@ -190,7 +190,7 @@ nixlPosixIOQueueUring::failQueuedIOs(void *ctx) {
             continue;
         }
         if (io->clb_) {
-            io->clb_(io->ctx_, 0, 1);
+            io->clb_(io->ctx_, 0, ECANCELED);
         }
         it = ios_to_submit_.erase(it);
         free_ios_.push_back(io);
@@ -199,6 +199,7 @@ nixlPosixIOQueueUring::failQueuedIOs(void *ctx) {
 
 void
 nixlPosixIOQueueUring::releaseIOIfIdle(nixlPosixIoUringIO *io) {
+    // Don't recycle a user_data key while an older cancel SQE can still match it.
     if (!io->in_flight_ && !io->cancel_pending_) {
         free_ios_.push_back(io);
     }
@@ -211,10 +212,10 @@ nixlPosixIOQueueUring::queueForSubmission(nixlPosixIoUringIO *io) {
 }
 
 void
-nixlPosixIOQueueUring::finishIO(nixlPosixIoUringIO *io, int res, bool error) {
-    if (error) {
+nixlPosixIOQueueUring::finishIO(nixlPosixIoUringIO *io, int error) {
+    if (error && error != ECANCELED) {
         NIXL_DEBUG << absl::StrFormat(
-            "IO operation incomplete: result %d, %zu bytes remaining", res, io->remaining());
+            "IO operation incomplete: error %d, %zu bytes remaining", error, io->remaining());
     }
 
     if (io->clb_) {
@@ -228,26 +229,26 @@ nixlPosixIOQueueUring::finishIO(nixlPosixIoUringIO *io, int res, bool error) {
 void
 nixlPosixIOQueueUring::handleIOCompletion(nixlPosixIoUringIO *io, int res) {
     if (res < 0) {
-        finishIO(io, res, true);
+        finishIO(io, -res);
         return;
     }
 
     const size_t completed = static_cast<size_t>(res);
 
     if (completed == 0 && io->remaining() != 0) {
-        finishIO(io, res, true);
+        finishIO(io, EIO);
         return;
     }
 
     io->advance(completed);
 
     if (io->remaining() == 0) {
-        finishIO(io, res, false);
+        finishIO(io, 0);
         return;
     }
 
     if (io->cancel_requested_) {
-        finishIO(io, res, true);
+        finishIO(io, ECANCELED);
         return;
     }
 
@@ -260,7 +261,12 @@ nixlPosixIOQueueUring::handleIOCompletion(nixlPosixIoUringIO *io, int res) {
 }
 
 void
-nixlPosixIOQueueUring::handleCancelCompletion(nixlPosixIoUringCancel *cancel) {
+nixlPosixIOQueueUring::handleCancelCompletion(nixlPosixIoUringCancel *cancel, int res) {
+    // ENOENT: already completed; EALREADY: too late to cancel. In all cases the
+    // original I/O CQE (not this one) tells us when the kernel is done with the buffer.
+    if (res < 0 && res != -ENOENT && res != -EALREADY) {
+        NIXL_WARN << "io_uring cancellation failed: " << nixl_strerror(-res);
+    }
     nixlPosixIoUringIO *io = cancel->io_;
     NIXL_ASSERT(io && io->cancel_pending_);
     io->cancel_pending_ = false;
@@ -282,10 +288,6 @@ nixlPosixIOQueueUring::post(void) {
 // Prepare I/O SQEs and submit every ring-ready SQE.
 nixl_status_t
 nixlPosixIOQueueUring::driveSubmissions(void) {
-    if (terminal_error_) {
-        return NIXL_IN_PROG;
-    }
-
     prepareSQEs();
 
     int ret = io_uring_submit(&uring);
@@ -293,8 +295,12 @@ nixlPosixIOQueueUring::driveSubmissions(void) {
         return NIXL_IN_PROG;
     }
 
-    NIXL_ERROR << "io_uring_submit failed: " << nixl_strerror(-ret);
-    terminal_error_ = true;
+    // Staged SQEs can already be visible to the kernel. Retry on later polls rather
+    // than declaring the transfer terminal while the kernel may still own its buffers.
+    if (!submit_error_logged_) {
+        NIXL_ERROR << "io_uring_submit failed: " << nixl_strerror(-ret);
+        submit_error_logged_ = true;
+    }
     return NIXL_IN_PROG;
 }
 
@@ -313,7 +319,7 @@ nixlPosixIOQueueUring::doCheckCompleted(void) {
             handleIOCompletion(static_cast<nixlPosixIoUringIO *>(data), res);
             break;
         case nixlPosixIoUringCQEKind::CANCEL:
-            handleCancelCompletion(static_cast<nixlPosixIoUringCancel *>(data));
+            handleCancelCompletion(static_cast<nixlPosixIoUringCancel *>(data), res);
             break;
         }
 
@@ -372,10 +378,6 @@ nixlPosixIOQueueUring::poll(void) {
     if (completion_status == NIXL_SUCCESS) {
         return NIXL_SUCCESS;
     }
-    if (terminal_error_) {
-        return NIXL_ERR_BACKEND;
-    }
-
     return driveSubmissions();
 }
 
@@ -385,7 +387,7 @@ nixlPosixIOQueueUring::cancel(void *ctx, nixlPosixIOQueueCancelDoneCb clb) {
         return 0;
     }
 
-    failQueuedIOs(ctx);
+    cancelQueuedIOs(ctx);
 
     unsigned cancels_requested = 0;
     for (auto &io : ios_) {
@@ -400,10 +402,7 @@ nixlPosixIOQueueUring::cancel(void *ctx, nixlPosixIOQueueCancelDoneCb clb) {
         }
     }
 
-    if (cancels_requested != 0) {
-        // Best-effort cancellation blocks only its owning request until callbacks are invoked.
-        driveSubmissions();
-    }
+    // Leave submission/reaping to progress, so requesting cancellation doesn't enter the kernel.
     return cancels_requested;
 }
 

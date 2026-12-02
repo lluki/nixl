@@ -29,6 +29,16 @@ Optionally POSIX plugin can also use liburing.
 `"<modes>:<path>"` string in `metaInfo` (path-mode, backend owns the
 open/close); see [`src/utils/file/README.md`](../../utils/file/README.md#path-mode-file-registration).
 
+## Transfer cancellation
+
+Only the io_uring engine supports `cancelXferReq()`. With Linux AIO or POSIX AIO,
+the request continues without cancellation.
+
+Cancellation drops I/O still queued in userspace and asks the kernel to cancel
+in-flight I/O. It does not undo bytes already written or read. If all I/O finishes
+first, the transfer succeeds. Keep the request, buffers, and registrations alive
+and poll `getXferStatus()` until it returns a terminal status, then release the request.
+
 ## Dependencies
 To enable Linux AIO support, you need to install the libaio package:
 
