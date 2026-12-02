@@ -99,6 +99,18 @@ getIoQueueType(const nixl_b_params_t *custom_params) {
     return selected.empty() ? nixlPosixIOQueue::getDefaultIoQueueType() : selected;
 }
 
+// Only the io_uring queue can abort in-flight I/O asynchronously. The Linux AIO and POSIX AIO
+// queues cannot reliably cancel buffered file I/O, so they do not advertise XFER_CANCEL and
+// the agent never forwards cancelXferReq() to them.
+nixl_backend_capability_t
+getPosixCapabilities(const nixl_b_params_t *custom_params) {
+    auto caps = nixl_backend_capability_t::LOCAL;
+    if (getIoQueueType(custom_params) == "URING") {
+        caps = caps | nixl_backend_capability_t::XFER_CANCEL;
+    }
+    return caps;
+}
+
 // Log completion percentage at regular intervals (every log_percent_step percent)
 void
 logOnPercentStep(unsigned int completed, unsigned int total) {
@@ -138,9 +150,18 @@ nixlPosixBackendReqH::nixlPosixBackendReqH(const nixl_xfer_op_t &op,
 void
 nixlPosixBackendReqH::ioDone(uint32_t data_size, int error) {
     num_confirmed_ios_++;
-    if (error && !transfer_failed_) {
-        NIXL_ERROR << "POSIX transfer failed: an io completed short or with an error";
-        transfer_failed_ = true;
+    if (error) {
+        if (!cancellation_requested_) {
+            real_failure_ = true;
+        }
+        if (!transfer_failed_) {
+            if (cancellation_requested_ && !real_failure_) {
+                NIXL_DEBUG << "POSIX io aborted by cancellation";
+            } else {
+                NIXL_ERROR << "POSIX transfer failed: an io completed short or with an error";
+            }
+            transfer_failed_ = true;
+        }
     }
     logOnPercentStep(num_confirmed_ios_, enqueued_ios_);
 }
@@ -181,6 +202,9 @@ nixlPosixBackendReqH::requestCancellation() {
 nixl_status_t
 nixlPosixBackendReqH::queueResult(nixl_status_t queue_result) {
     if (queue_result < 0) {
+        if (!cancellation_requested_) {
+            real_failure_ = true;
+        }
         transfer_failed_ = true;
     }
 
@@ -193,7 +217,19 @@ nixlPosixBackendReqH::queueResult(nixl_status_t queue_result) {
     if (queue_result < 0) {
         return queue_result;
     }
-    return transfer_failed_ ? NIXL_ERR_BACKEND : NIXL_SUCCESS;
+    if (!transfer_failed_) {
+        return NIXL_SUCCESS;
+    }
+    return (user_cancel_requested_ && !real_failure_) ? NIXL_ERR_CANCELED : NIXL_ERR_BACKEND;
+}
+
+void
+nixlPosixBackendReqH::cancel() {
+    if (isComplete()) {
+        return;
+    }
+    user_cancel_requested_ = true;
+    requestCancellation();
 }
 
 nixl_status_t
@@ -224,6 +260,8 @@ nixlPosixBackendReqH::postXfer() {
     num_confirmed_ios_ = 0;
     transfer_failed_ = false;
     cancellation_requested_ = false;
+    user_cancel_requested_ = false;
+    real_failure_ = false;
     cancels_expected_ = 0;
     cancels_seen_ = 0;
 
@@ -272,7 +310,7 @@ nixlPosixEngine::getPluginParams() {
 }
 
 nixlPosixEngine::nixlPosixEngine(const nixlBackendInitParams *init_params)
-    : nixlBackendEngine(init_params, nixl_backend_capability_t::LOCAL),
+    : nixlBackendEngine(init_params, getPosixCapabilities(init_params->customParams)),
       io_queue_type_(getIoQueueType(init_params->customParams)),
       io_queue_(nixlPosixIOQueue::instantiate(
           io_queue_type_,
@@ -427,6 +465,18 @@ nixlPosixEngine::releaseReqH(nixlBackendReqH *handle) const {
     catch (const nixlPosixBackendReqH::exception &e) {
         NIXL_ERROR << e.what();
         return e.code();
+    }
+}
+
+void
+nixlPosixEngine::cancelXfer(nixlBackendReqH *handle) const {
+    try {
+        auto &posix_handle = castPosixHandle(handle);
+        NIXL_LOCK_GUARD(io_queue_lock_);
+        posix_handle.cancel();
+    }
+    catch (const nixlPosixBackendReqH::exception &e) {
+        NIXL_ERROR << e.what();
     }
 }
 

@@ -59,6 +59,13 @@ public:
     unsigned
     requestCancellation();
 
+    // User-requested cancellation (nixlAgent::cancelXferReq). Same as requestCancellation(),
+    // and a successful abort makes checkXfer() report NIXL_ERR_CANCELED instead of
+    // NIXL_ERR_BACKEND, unless an I/O had already failed on its own. A no-op on a complete
+    // request, so a completion that wins the race keeps its real status.
+    void
+    cancel();
+
     // Exception classes
     class exception : public std::exception {
     private:
@@ -92,6 +99,8 @@ private:
     int num_confirmed_ios_ = 0; // Number of confirmed IOs
     bool transfer_failed_ = false; // Set if any io of the current transfer failed
     bool cancellation_requested_ = false; // Set when cancellation begins for this transfer
+    bool user_cancel_requested_ = false; // Set when the client asked for the cancellation
+    bool real_failure_ = false; // An I/O failed before any cancellation began
     unsigned cancels_expected_ = 0; // Cancellations expected for this request
     unsigned cancels_seen_ = 0; // Cancellations completed for this request
     std::unique_ptr<nixlPosixIOQueue> &io_queue_; // Async I/O queue instance
@@ -157,6 +166,9 @@ public:
     checkXfer(nixlBackendReqH *handle) const override;
     nixl_status_t
     releaseReqH(nixlBackendReqH *handle) const override;
+
+    void
+    cancelXfer(nixlBackendReqH *handle) const override;
 
     nixl_status_t
     queryMem(const nixl_reg_dlist_t &descs, std::vector<nixl_query_resp_t> &resp) const override;

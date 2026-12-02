@@ -345,6 +345,103 @@ main() {
         URING_CHECK(test.drain() == NIXL_SUCCESS && cancel_completions == 1);
     }
     {
+        // User cancellation of a request with I/O queued behind a full ring and I/O in flight.
+        // Queued I/O fails synchronously, so the outcome is deterministically canceled.
+        constexpr int count = 48;
+        uringTest test(submit_mode_t::PASS_THROUGH, count);
+        nixlPosixFileMD file_md(test.fd, "");
+        uringRequest transfer(test, file_md, 0, NIXL_WRITE, 0, count);
+        URING_CHECK(transfer.request.postXfer() == NIXL_IN_PROG);
+        transfer.request.cancel();
+        transfer.request.cancel(); // idempotent
+        URING_CHECK(waitFor(transfer) == NIXL_ERR_CANCELED);
+        URING_CHECK(transfer.request.isComplete());
+        URING_CHECK(test.drain() == NIXL_SUCCESS);
+        URING_CHECK(waitFor(transfer) == NIXL_ERR_CANCELED); // terminal status is stable
+        // The queue is fully reusable after the drain, and the request can be reposted.
+        URING_CHECK(transfer.request.postXfer() == NIXL_IN_PROG);
+        URING_CHECK(waitFor(transfer) == NIXL_SUCCESS);
+        URING_CHECK(test.drain() == NIXL_SUCCESS);
+    }
+    {
+        // In-flight cancellation: a read from an empty pipe never completes on its own.
+        int pipe_fds[2];
+        URING_CHECK(pipe(pipe_fds) == 0);
+        uringTest test(submit_mode_t::PASS_THROUGH);
+        nixlPosixFileMD pipe_md(pipe_fds[0], "");
+        uringRequest transfer(test, pipe_md, 0, NIXL_READ);
+        URING_CHECK(transfer.request.postXfer() == NIXL_IN_PROG);
+        for (int i = 0; i < 100; i++) {
+            URING_CHECK(transfer.request.checkXfer() == NIXL_IN_PROG);
+            std::this_thread::sleep_for(poll_pause);
+        }
+        // The buffer stays owned by the request until the kernel has drained it.
+        URING_CHECK(!transfer.request.isComplete());
+        transfer.request.cancel();
+        URING_CHECK(waitFor(transfer) == NIXL_ERR_CANCELED);
+        URING_CHECK(transfer.request.isComplete());
+        URING_CHECK(test.drain() == NIXL_SUCCESS);
+        // Data written after the cancellation must not land in the canceled buffer.
+        std::memset(test.buffers[0].data(), 0, block_size);
+        char byte = 0x7f;
+        URING_CHECK(write(pipe_fds[1], &byte, 1) == 1);
+        URING_CHECK(test.drain() == NIXL_SUCCESS);
+        URING_CHECK(test.buffers[0][0] == 0);
+        close(pipe_fds[0]);
+        close(pipe_fds[1]);
+    }
+    {
+        // Cancel on an already finished request keeps the real status.
+        uringTest test(submit_mode_t::PASS_THROUGH);
+        nixlPosixFileMD file_md(test.fd, "");
+        uringRequest done(test, file_md, 0);
+        URING_CHECK(done.request.postXfer() == NIXL_IN_PROG);
+        URING_CHECK(waitFor(done) == NIXL_SUCCESS);
+        done.request.cancel();
+        URING_CHECK(done.request.checkXfer() == NIXL_SUCCESS);
+
+        // A genuine I/O failure (short read) is not reported as a cancellation.
+        nixlPosixFileMD empty_md(test.fd, "");
+        URING_CHECK(ftruncate(test.fd, 0) == 0);
+        uringRequest failed(test, file_md, 0, NIXL_READ);
+        URING_CHECK(failed.request.postXfer() == NIXL_IN_PROG);
+        URING_CHECK(waitFor(failed) == NIXL_ERR_BACKEND);
+        failed.request.cancel();
+        URING_CHECK(failed.request.checkXfer() == NIXL_ERR_BACKEND);
+    }
+    {
+        // Completion race: cancel right after posting a fast request. Either outcome is valid,
+        // but the request must always drain, and written data is intact on success.
+        int succeeded = 0, canceled = 0;
+        for (int round = 0; round < 500; round++) {
+            uringTest test(submit_mode_t::PASS_THROUGH, 4);
+            nixlPosixFileMD file_md(test.fd, "");
+            uringRequest transfer(test, file_md, 0, NIXL_WRITE, 0, 4);
+            URING_CHECK(transfer.request.postXfer() == NIXL_IN_PROG);
+            if (round % 2) {
+                std::this_thread::sleep_for(std::chrono::microseconds(round % 50));
+            }
+            transfer.request.cancel();
+            const nixl_status_t status = waitFor(transfer);
+            URING_CHECK(status == NIXL_SUCCESS || status == NIXL_ERR_CANCELED);
+            URING_CHECK(test.drain() == NIXL_SUCCESS);
+            if (status == NIXL_SUCCESS) {
+                succeeded++;
+                std::array<char, block_size> actual{};
+                for (int i = 0; i < 4; i++) {
+                    URING_CHECK(pread(test.fd, actual.data(), block_size, i * block_size) ==
+                                static_cast<ssize_t>(block_size));
+                    URING_CHECK(std::memcmp(actual.data(), test.buffers[i].data(), block_size) ==
+                                0);
+                }
+            } else {
+                canceled++;
+            }
+        }
+        std::cout << "cancel race: " << succeeded << " completed, " << canceled << " canceled"
+                  << std::endl;
+    }
+    {
         constexpr int pool_size = 64, active_count = pool_size - 1;
         uringTest test(submit_mode_t::PASS_THROUGH, pool_size + 1);
         nixlPosixFileMD file_md(test.fd, "");

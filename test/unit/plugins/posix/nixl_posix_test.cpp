@@ -1286,6 +1286,113 @@ runFdModeReuseCheck() {
     return 0;
 }
 
+// Agent-level cancellation: cancelXferReq() on an in-flight write must leave a terminal status of
+// NIXL_SUCCESS (the transfer won the race) or NIXL_ERR_CANCELED, never NIXL_ERR_BACKEND, and the
+// request must be releasable afterwards. Queues without cancel support just run to completion.
+static int
+test_posix_cancel(const std::string &test_files_dir_path_abs_path, bool use_uring) {
+    constexpr int num_transfers = 256;
+    constexpr size_t transfer_size = 128 * 1024;
+
+    nixl_b_params_t params;
+    params["use_uring"] = use_uring ? "true" : "false";
+    if (use_uring) {
+        params["use_aio"] = "false";
+    }
+
+    print_segment_title("NIXL STORAGE CANCEL TEST STARTING (POSIX PLUGIN)");
+
+    releaseTestBuffers bufs;
+    if (setup_release_test_buffers(
+            test_files_dir_path_abs_path, "_cx_", num_transfers, transfer_size, bufs) != 0) {
+        return 1;
+    }
+
+    nixlAgentConfig cfg;
+    nixlAgent agent("POSIXCancelTester", cfg);
+    nixlBackendH *posix = nullptr;
+    if (agent.createBackend("POSIX", params, posix) != NIXL_SUCCESS) {
+        std::cerr << "Failed to create POSIX backend" << std::endl;
+        return 1;
+    }
+    if (agent.registerMem(bufs.dram_for_posix) != NIXL_SUCCESS ||
+        agent.registerMem(bufs.file_for_posix) != NIXL_SUCCESS) {
+        std::cerr << "Failed to register memory with NIXL" << std::endl;
+        return 1;
+    }
+
+    int canceled = 0, succeeded = 0;
+    for (int round = 0; round < 20; round++) {
+        nixlXferReqH *treq = nullptr;
+        nixl_status_t status = agent.createXferReq(NIXL_WRITE,
+                                                   bufs.dram_for_posix_xfer,
+                                                   bufs.file_for_posix_xfer,
+                                                   "POSIXCancelTester",
+                                                   treq);
+        if (status != NIXL_SUCCESS) {
+            std::cerr << "Failed to create cancel transfer request" << std::endl;
+            return 1;
+        }
+        status = agent.postXferReq(treq);
+        if (status != NIXL_IN_PROG && status != NIXL_SUCCESS) {
+            std::cerr << "Unexpected post status: " << nixlEnumStrings::statusStr(status)
+                      << std::endl;
+            agent.releaseXferReq(treq);
+            return 1;
+        }
+        if (status == NIXL_IN_PROG) {
+            agent.cancelXferReq(*treq);
+            agent.cancelXferReq(*treq); // repeated cancellation is allowed
+        }
+        if (status == NIXL_IN_PROG) {
+            do {
+                status = agent.getXferStatus(treq);
+            } while (status == NIXL_IN_PROG);
+        }
+        if (status != NIXL_SUCCESS && status != NIXL_ERR_CANCELED) {
+            std::cerr << "Unexpected terminal status after cancel: "
+                      << nixlEnumStrings::statusStr(status) << std::endl;
+            agent.releaseXferReq(treq);
+            return 1;
+        }
+        (status == NIXL_SUCCESS ? succeeded : canceled)++;
+        // Cancel on a finished request is ignored and keeps the status.
+        agent.cancelXferReq(*treq);
+        if (agent.getXferStatus(treq) != status) {
+            std::cerr << "Terminal status changed after late cancel" << std::endl;
+            agent.releaseXferReq(treq);
+            return 1;
+        }
+        if (agent.releaseXferReq(treq) != NIXL_SUCCESS) {
+            std::cerr << "Failed to release canceled request" << std::endl;
+            return 1;
+        }
+    }
+    std::cout << "Cancel test: " << succeeded << " completed, " << canceled << " canceled"
+              << std::endl;
+
+    // The queue must work normally after cancellations.
+    nixlXferReqH *treq = nullptr;
+    if (agent.createXferReq(NIXL_WRITE,
+                            bufs.dram_for_posix_xfer,
+                            bufs.file_for_posix_xfer,
+                            "POSIXCancelTester",
+                            treq) != NIXL_SUCCESS) {
+        return 1;
+    }
+    nixl_status_t status = agent.postXferReq(treq);
+    while (status == NIXL_IN_PROG) {
+        status = agent.getXferStatus(treq);
+    }
+    agent.releaseXferReq(treq);
+    if (status != NIXL_SUCCESS) {
+        std::cerr << "Post-cancel transfer failed: " << nixlEnumStrings::statusStr(status)
+                  << std::endl;
+        return 1;
+    }
+    return 0;
+}
+
 int
 main (int argc, char *argv[]) {
     if (page_size <= 0) {
@@ -1403,6 +1510,13 @@ main (int argc, char *argv[]) {
     ret = test_posix_release_active(test_files_dir_path_abs_path, use_uring);
     if (ret != 0) {
         std::cerr << "Release-Active Test failed" << std::endl;
+        return 1;
+    }
+
+    phase_num = 1;
+    ret = test_posix_cancel(test_files_dir_path_abs_path, use_uring);
+    if (ret != 0) {
+        std::cerr << "Cancel Test failed" << std::endl;
         return 1;
     }
 
