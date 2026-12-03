@@ -18,6 +18,7 @@
 #include "io_queue.h"
 #include "common/nixl_log.h"
 #include <aio.h>
+#include <cerrno>
 
 #define MAX_IO_SUBMIT_BATCH_SIZE 64
 #define MAX_IO_CHECK_COMPLETED_BATCH_SIZE 64
@@ -103,8 +104,6 @@ nixlPosixIOQueueAIO::post(void) {
     int num_ios = std::min(MAX_IO_SUBMIT_BATCH_SIZE, (int)ios_to_submit_.size());
     for (int i = 0; i < num_ios; i++) {
         nixlPosixAioIO *io = ios_to_submit_.front();
-        ios_to_submit_.pop_front();
-
         int ret;
         if (io->read_) {
             ret = aio_read(&io->aio_);
@@ -112,13 +111,20 @@ nixlPosixIOQueueAIO::post(void) {
             ret = aio_write(&io->aio_);
         }
 
-        if (ret < 0) {
-            NIXL_ERROR << "aio_submit failed: " << nixl_strerror(-ret);
-            ios_to_submit_.push_front(io);
-            return NIXL_ERR_BACKEND;
+        const int error = ret < 0 ? errno : 0;
+        if (error == EAGAIN || error == EINTR) {
+            break; // Keep the entry queued and retry after reaping completions.
         }
 
-        ios_in_flight_.push_back(io);
+        if (error) {
+            NIXL_ERROR << "aio_submit failed: " << nixl_strerror(error);
+            if (io->clb_) {
+                io->clb_(io->ctx_, 0, error);
+            }
+            free_ios_.splice(free_ios_.end(), ios_to_submit_, ios_to_submit_.begin());
+        } else {
+            ios_in_flight_.splice(ios_in_flight_.end(), ios_to_submit_, ios_to_submit_.begin());
+        }
     }
 
     return NIXL_IN_PROG;
@@ -130,36 +136,24 @@ nixlPosixIOQueueAIO::doCheckCompleted(void) {
         return NIXL_SUCCESS; // No blocks in flight
     }
 
-    int num_ios = std::min(MAX_IO_CHECK_COMPLETED_BATCH_SIZE, (int)ios_in_flight_.size());
-    for (auto it = ios_in_flight_.begin(); it != ios_in_flight_.end();) {
-        nixlPosixAioIO *io = *it;
-        int status = aio_error(&io->aio_);
-        if (status == 0) {
-            ssize_t ret = aio_return(&io->aio_);
-            if (ret < 0 || ret != static_cast<ssize_t>(io->aio_.aio_nbytes)) {
-                NIXL_ERROR << "aio_return failed: " << nixl_strerror(-ret);
-                ios_in_flight_.push_front(io);
-                return NIXL_ERR_BACKEND;
-            }
-            if (io->clb_) {
-                io->clb_(io->ctx_, ret, 0);
-            }
-            it = ios_in_flight_.erase(it);
-            free_ios_.push_back(io);
-        } else if (status == EINPROGRESS) {
-            return NIXL_IN_PROG;
-        } else {
-            NIXL_ERROR << "aio_error failed: " << nixl_strerror(-status);
-            ios_in_flight_.push_front(io);
-            return NIXL_ERR_BACKEND;
+    int budget = MAX_IO_CHECK_COMPLETED_BATCH_SIZE;
+    for (auto it = ios_in_flight_.begin(); it != ios_in_flight_.end() && budget > 0; --budget) {
+        const auto current = it++;
+        nixlPosixAioIO *io = *current;
+        const int status = aio_error(&io->aio_);
+        if (status == EINPROGRESS) {
+            // Retry this entry on the next poll; other entries can already be done.
+            continue;
         }
 
-        it++;
-
-        num_ios--;
-        if (num_ios == 0) {
-            break;
+        // aio_return must be called once per completed operation, including failed I/O.
+        const ssize_t ret = aio_return(&io->aio_);
+        const bool full_io = ret == static_cast<ssize_t>(io->aio_.aio_nbytes);
+        const int error = status != 0 ? status : (full_io ? 0 : EIO);
+        if (io->clb_) {
+            io->clb_(io->ctx_, error ? 0 : static_cast<uint32_t>(ret), error);
         }
+        free_ios_.splice(free_ios_.end(), ios_in_flight_, current);
     }
 
     return ios_in_flight_.empty() ? NIXL_SUCCESS : NIXL_IN_PROG;
@@ -167,12 +161,9 @@ nixlPosixIOQueueAIO::doCheckCompleted(void) {
 
 nixl_status_t
 nixlPosixIOQueueAIO::poll(void) {
-    nixl_status_t status = post();
-    if (status < 0) {
-        return status;
-    }
-
-    return doCheckCompleted();
+    post();
+    const auto status = doCheckCompleted();
+    return ios_to_submit_.empty() ? status : NIXL_IN_PROG;
 }
 
 std::unique_ptr<nixlPosixIOQueue>

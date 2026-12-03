@@ -25,6 +25,7 @@
 #include <functional>
 #include "backend_aux.h"
 
+// Zero means success; io_uring reports ECANCELED for I/O aborted by cancellation.
 using nixlPosixIOQueueDoneCb = std::function<void(void *ctx, uint32_t data_size, int error)>;
 using nixlPosixIOQueueCancelDoneCb = std::function<void(void *ctx)>;
 

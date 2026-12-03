@@ -17,7 +17,7 @@
 
 #include <iostream>
 #include <cmath>
-#include <errno.h>
+#include <cerrno>
 #include <fcntl.h>
 #include <memory>
 #include <optional>
@@ -99,6 +99,17 @@ getIoQueueType(const nixl_b_params_t *custom_params) {
     return selected.empty() ? nixlPosixIOQueue::getDefaultIoQueueType() : selected;
 }
 
+// Only the io_uring queue implements the asynchronous user-facing cancellation contract.
+nixl_backend_capability_t
+getPosixCapabilities(std::string_view queue_type) {
+#ifdef HAVE_LIBURING
+    if (queue_type == "URING") {
+        return nixl_backend_capability_t::LOCAL | nixl_backend_capability_t::XFER_CANCEL;
+    }
+#endif
+    return nixl_backend_capability_t::LOCAL;
+}
+
 // Log completion percentage at regular intervals (every log_percent_step percent)
 void
 logOnPercentStep(unsigned int completed, unsigned int total) {
@@ -138,7 +149,9 @@ nixlPosixBackendReqH::nixlPosixBackendReqH(const nixl_xfer_op_t &op,
 void
 nixlPosixBackendReqH::ioDone(uint32_t data_size, int error) {
     num_confirmed_ios_++;
-    if (error && !transfer_failed_) {
+    if (error == ECANCELED && cancellation_requested_) {
+        transfer_canceled_ = true;
+    } else if (error && !transfer_failed_) {
         NIXL_ERROR << "POSIX transfer failed: an io completed short or with an error";
         transfer_failed_ = true;
     }
@@ -167,15 +180,14 @@ nixlPosixBackendReqH::prepXfer() {
     return NIXL_SUCCESS;
 }
 
-unsigned
+void
 nixlPosixBackendReqH::requestCancellation() {
     if (cancellation_requested_ || isComplete()) {
-        return 0;
+        return;
     }
 
     cancellation_requested_ = true;
     cancels_expected_ = io_queue_->cancel(this, cancelDoneClb);
-    return cancels_expected_;
 }
 
 nixl_status_t
@@ -193,7 +205,10 @@ nixlPosixBackendReqH::queueResult(nixl_status_t queue_result) {
     if (queue_result < 0) {
         return queue_result;
     }
-    return transfer_failed_ ? NIXL_ERR_BACKEND : NIXL_SUCCESS;
+    if (transfer_failed_) {
+        return NIXL_ERR_BACKEND;
+    }
+    return transfer_canceled_ ? NIXL_ERR_CANCELED : NIXL_SUCCESS;
 }
 
 nixl_status_t
@@ -206,11 +221,8 @@ nixlPosixBackendReqH::checkXfer() {
     if (isComplete()) {
         return queueResult(NIXL_SUCCESS);
     }
-    if (status < 0) {
-        // poll() errors are terminal and queue-wide. Outstanding work may remain.
-        return status;
-    }
-
+    // A queue-wide error is not a completion for this request. Keep the handle and its
+    // buffers alive until the outstanding callbacks have all run.
     return queueResult(status);
 }
 
@@ -220,10 +232,14 @@ nixlPosixBackendReqH::postXfer() {
         NIXL_ERROR << "POSIX I/O queue is not initialized";
         return NIXL_ERR_BACKEND;
     }
+    if (!isComplete()) {
+        return NIXL_ERR_REPOST_ACTIVE;
+    }
     enqueued_ios_ = 0;
     num_confirmed_ios_ = 0;
     transfer_failed_ = false;
     cancellation_requested_ = false;
+    transfer_canceled_ = false;
     cancels_expected_ = 0;
     cancels_seen_ = 0;
 
@@ -272,14 +288,16 @@ nixlPosixEngine::getPluginParams() {
 }
 
 nixlPosixEngine::nixlPosixEngine(const nixlBackendInitParams *init_params)
-    : nixlBackendEngine(init_params, nixl_backend_capability_t::LOCAL),
-      io_queue_type_(getIoQueueType(init_params->customParams)),
+    : nixlPosixEngine(init_params, getIoQueueType(init_params->customParams)) {}
+
+nixlPosixEngine::nixlPosixEngine(const nixlBackendInitParams *init_params, std::string_view queue_type)
+    : nixlBackendEngine(init_params, getPosixCapabilities(queue_type)),
       io_queue_(nixlPosixIOQueue::instantiate(
-          io_queue_type_,
+          queue_type,
           nixl::getBackendParamDefaulted(init_params->customParams, "ios_pool_size", 0u),
           nixl::getBackendParamDefaulted(init_params->customParams, "kernel_queue_size", 0u))),
       io_queue_lock_(init_params->syncMode) {
-    if (io_queue_type_.empty()) {
+    if (queue_type.empty()) {
         initErr = true;
         NIXL_ERROR << "Failed to initialize POSIX backend - no supported io queue type found";
         return;
@@ -287,11 +305,11 @@ nixlPosixEngine::nixlPosixEngine(const nixlBackendInitParams *init_params)
     if (!io_queue_) {
         initErr = true;
         NIXL_ERROR << "Failed to initialize POSIX backend - unavailable io queue type requested: "
-                   << io_queue_type_;
+                   << queue_type;
         return;
     }
     NIXL_INFO << absl::StrFormat("POSIX backend initialized using io queue type: %s",
-                                 io_queue_type_);
+                                 queue_type);
 }
 
 nixl_status_t
@@ -408,17 +426,14 @@ nixlPosixEngine::checkXfer(nixlBackendReqH *handle) const {
 }
 
 // A request with outstanding I/O is refused rather than freed: queue entries reference it
-// as their completion callback context. The refusal requests cancellation of the remaining
-// I/O, and the caller polls the request to completion before retrying the release.
+// as their completion callback context. The caller polls to completion before retrying release.
 nixl_status_t
 nixlPosixEngine::releaseReqH(nixlBackendReqH *handle) const {
     try {
         auto &posix_handle = castPosixHandle(handle);
         NIXL_LOCK_GUARD(io_queue_lock_);
         if (!posix_handle.isComplete()) {
-            posix_handle.requestCancellation();
-            NIXL_DEBUG << "POSIX request has outstanding completions; "
-                          "cancellation requested, not releasing";
+            NIXL_DEBUG << "POSIX request has outstanding completions; not releasing";
             return NIXL_ERR_REPOST_ACTIVE;
         }
         delete handle;
@@ -427,6 +442,21 @@ nixlPosixEngine::releaseReqH(nixlBackendReqH *handle) const {
     catch (const nixlPosixBackendReqH::exception &e) {
         NIXL_ERROR << e.what();
         return e.code();
+    }
+}
+
+void
+nixlPosixEngine::cancelXfer(nixlBackendReqH *handle) const {
+    if (!supportsCapability(nixl_backend_capability_t::XFER_CANCEL)) {
+        return;
+    }
+    try {
+        auto &posix_handle = castPosixHandle(handle);
+        NIXL_LOCK_GUARD(io_queue_lock_);
+        posix_handle.requestCancellation();
+    }
+    catch (const nixlPosixBackendReqH::exception &e) {
+        NIXL_ERROR << e.what();
     }
 }
 

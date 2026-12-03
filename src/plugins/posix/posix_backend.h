@@ -53,10 +53,8 @@ public:
         return num_confirmed_ios_ == enqueued_ios_ && cancels_expected_ == cancels_seen_;
     }
 
-    // Best-effort abort of outstanding I/O. Queued entries fail synchronously; in-flight
-    // ones get async cancels that isComplete() waits for. Idempotent, and a no-op on a
-    // complete request. Returns the number of async cancellations requested.
-    unsigned
+    // Best-effort abort of outstanding I/O. Idempotent; completion can still win the race.
+    void
     requestCancellation();
 
     // Exception classes
@@ -92,6 +90,7 @@ private:
     int num_confirmed_ios_ = 0; // Number of confirmed IOs
     bool transfer_failed_ = false; // Set if any io of the current transfer failed
     bool cancellation_requested_ = false; // Set when cancellation begins for this transfer
+    bool transfer_canceled_ = false; // At least one I/O was aborted by cancellation
     unsigned cancels_expected_ = 0; // Cancellations expected for this request
     unsigned cancels_seen_ = 0; // Cancellations completed for this request
     std::unique_ptr<nixlPosixIOQueue> &io_queue_; // Async I/O queue instance
@@ -99,7 +98,7 @@ private:
 
 class nixlPosixEngine : public nixlBackendEngine {
 private:
-    std::string_view io_queue_type_;
+    nixlPosixEngine(const nixlBackendInitParams *init_params, std::string_view queue_type);
     mutable std::unique_ptr<nixlPosixIOQueue> io_queue_;
     mutable nixlLock io_queue_lock_;
     nixl::PathModeDevIdRegistry path_mode_devids_;
@@ -157,6 +156,9 @@ public:
     checkXfer(nixlBackendReqH *handle) const override;
     nixl_status_t
     releaseReqH(nixlBackendReqH *handle) const override;
+
+    void
+    cancelXfer(nixlBackendReqH *handle) const override;
 
     nixl_status_t
     queryMem(const nixl_reg_dlist_t &descs, std::vector<nixl_query_resp_t> &resp) const override;
